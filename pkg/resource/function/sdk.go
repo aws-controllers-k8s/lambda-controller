@@ -386,6 +386,22 @@ func (rm *resourceManager) sdkFind(
 	if r.ko.Spec.Code != nil && r.ko.Spec.Code.S3BucketRef != nil {
 		ko.Spec.Code.S3BucketRef = r.ko.Spec.Code.S3BucketRef
 	}
+	// An omitted block leaves the image overrides unmanaged. A declared block can set or clear them.
+	if r.ko.Spec.ImageConfig != nil && resp.Configuration.PackageType == svcsdktypes.PackageTypeImage {
+		switch image := ko.Status.ImageConfigResponse; {
+		case image != nil && image.Error != nil:
+			// Defer image updates until Lambda can return the overrides. Function references can still resolve.
+			ackcondition.SetAdvisory(&resource{ko}, corev1.ConditionTrue,
+				aws.String("Lambda could not return the image configuration. "+
+					"ACK defers changes to spec.imageConfig until the next reconciliation that can read the overrides. "+
+					"See status.imageConfigResponse.error for details."),
+				aws.String("ImageConfigUnavailable"))
+		case image != nil && image.ImageConfig != nil:
+			ko.Spec.ImageConfig = image.ImageConfig.DeepCopy()
+		default:
+			ko.Spec.ImageConfig = nil
+		}
+	}
 	if resp.Configuration.Layers != nil {
 		f16 := []*svcapitypes.Layer{}
 		layer := []*string{}

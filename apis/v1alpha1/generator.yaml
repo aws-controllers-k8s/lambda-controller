@@ -109,6 +109,11 @@ resources:
       Name:
         is_primary_key: true
         is_required: true
+      # customPreCompare compares container arguments in order and treats
+      # absent and empty overrides as equivalent.
+      ImageConfig:
+        compare:
+          is_ignored: true
       ReservedConcurrentExecutions:
         from:
           operation: PutFunctionConcurrency

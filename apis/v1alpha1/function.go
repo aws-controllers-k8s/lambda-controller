@@ -82,6 +82,11 @@ type FunctionSpec struct {
 	Handler *string `json:"handler,omitempty"`
 	// Container image configuration values (https://docs.aws.amazon.com/lambda/latest/dg/images-create.html#images-parms)
 	// that override the values in the container image Dockerfile.
+	//
+	// Omit imageConfig to leave existing Lambda image overrides unmanaged.
+	// When imageConfig is present, ACK manages all three overrides. Omit an
+	// individual override to use its container image default. Set imageConfig
+	// to {} to restore all container image defaults.
 	ImageConfig *ImageConfig `json:"imageConfig,omitempty"`
 	// The ARN of the Key Management Service (KMS) customer managed key that's used
 	// to encrypt the following resources:

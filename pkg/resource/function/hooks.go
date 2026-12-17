@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	svcsdk "github.com/aws/aws-sdk-go-v2/service/lambda"
 	svcsdktypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"k8s.io/apimachinery/pkg/api/equality"
 )
 
 var (
@@ -268,22 +269,13 @@ func (rm *resourceManager) updateFunctionConfiguration(
 		}
 	}
 
-	if delta.DifferentAt("Spec.ImageConfig") {
-		if dspec.ImageConfig != nil && dspec.Code.ImageURI != nil && *dspec.Code.ImageURI != "" {
-			imageConfig := &svcsdktypes.ImageConfig{}
-			if dspec.ImageConfig != nil {
-				imageConfigCopy := dspec.ImageConfig.DeepCopy()
-				imageConfig.Command = make([]string, len(imageConfigCopy.Command))
-				for i, elem := range imageConfigCopy.Command {
-					imageConfig.Command[i] = *elem
-				}
-				imageConfig.EntryPoint = make([]string, len(imageConfigCopy.EntryPoint))
-				for i, elem := range imageConfigCopy.EntryPoint {
-					imageConfig.EntryPoint[i] = *elem
-				}
-				imageConfig.WorkingDirectory = imageConfigCopy.WorkingDirectory
-			}
-			input.ImageConfig = imageConfig
+	if image := dspec.ImageConfig; image != nil && delta.DifferentAt("Spec.ImageConfig") {
+		input.ImageConfig = &svcsdktypes.ImageConfig{WorkingDirectory: image.WorkingDirectory}
+		if image.Command != nil {
+			input.ImageConfig.Command = aws.ToStringSlice(image.Command)
+		}
+		if image.EntryPoint != nil {
+			input.ImageConfig.EntryPoint = aws.ToStringSlice(image.EntryPoint)
 		}
 	}
 
@@ -559,6 +551,8 @@ func customPreCompare(
 	a *resource,
 	b *resource,
 ) {
+	compareImageConfig(delta, a.ko.Spec.ImageConfig, b.ko.Spec.ImageConfig)
+
 	// No need to compare difference in S3 Key/Bucket/ObjectVersion. As in sdkFind() there is a copy 'ko := r.ko.DeepCopy()'
 	// of S3 Key/Bucket/ObjectVersion passed. This 'ko' then stores the values of latest S3 fields which API returns
 	// and compares it with desired field values. Since the API doesn't return values of S3 fields, it doesn't
@@ -582,6 +576,25 @@ func customPreCompare(
 				}
 			}
 		}
+	}
+}
+
+func compareImageConfig(delta *ackcompare.Delta, desired, observed *svcapitypes.ImageConfig) {
+	if desired == nil {
+		return
+	}
+	// Lambda can report no overrides as an absent or empty ImageConfig.
+	if observed == nil {
+		observed = &svcapitypes.ImageConfig{}
+	}
+	if !equality.Semantic.DeepEqual(desired.Command, observed.Command) {
+		delta.Add("Spec.ImageConfig.Command", desired.Command, observed.Command)
+	}
+	if !equality.Semantic.DeepEqual(desired.EntryPoint, observed.EntryPoint) {
+		delta.Add("Spec.ImageConfig.EntryPoint", desired.EntryPoint, observed.EntryPoint)
+	}
+	if aws.ToString(desired.WorkingDirectory) != aws.ToString(observed.WorkingDirectory) {
+		delta.Add("Spec.ImageConfig.WorkingDirectory", desired.WorkingDirectory, observed.WorkingDirectory)
 	}
 }
 
