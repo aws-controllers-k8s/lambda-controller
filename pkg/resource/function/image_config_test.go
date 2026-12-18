@@ -78,6 +78,9 @@ func TestFunctionImageConfig(t *testing.T) {
 		Command:          []string{"one", "two"},
 		WorkingDirectory: aws.String("/app"),
 	}}
+	unavailable := &svcsdktypes.ImageConfigResponse{Error: &svcsdktypes.ImageConfigError{
+		ErrorCode: aws.String("AccessDeniedException"),
+	}}
 	for _, tc := range []struct {
 		name        string
 		zip         bool
@@ -86,6 +89,7 @@ func TestFunctionImageConfig(t *testing.T) {
 		description *string
 		paths       []string
 		wantImage   *svcsdktypes.ImageConfig
+		wantUnknown bool
 	}{
 		{
 			name:        "change entry point and description",
@@ -142,13 +146,16 @@ func TestFunctionImageConfig(t *testing.T) {
 			}},
 		},
 		{
-			name:        "unavailable overrides allow unrelated updates",
+			name:        "unavailable declared overrides set sync unknown and allow unrelated updates",
+			response:    unavailable,
+			desired:     &svcapitypes.ImageConfig{WorkingDirectory: aws.String("/app")},
 			description: aws.String("after"),
 			paths:       []string{"Spec.Description"},
-			response: &svcsdktypes.ImageConfigResponse{Error: &svcsdktypes.ImageConfigError{
-				ErrorCode: aws.String("AccessDeniedException"),
-			}},
-			desired: &svcapitypes.ImageConfig{WorkingDirectory: aws.String("/app")},
+			wantUnknown: true,
+		},
+		{
+			name:     "unavailable unmanaged overrides leave sync to the runtime",
+			response: unavailable,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,18 +192,16 @@ func TestFunctionImageConfig(t *testing.T) {
 				return rm.concreteResource(latest)
 			}
 			latest := read()
-			if tc.response != nil && tc.response.Error != nil {
-				advisory := ackcondition.AdvisoryWithReason(latest, "ImageConfigUnavailable")
-				if advisory == nil || advisory.Status != corev1.ConditionTrue {
-					t.Fatalf("missing advisory for unreadable image configuration: %+v", advisory)
+			synced := ackcondition.Synced(latest)
+			if tc.wantUnknown {
+				if synced == nil || synced.Status != corev1.ConditionUnknown || aws.ToString(synced.Reason) != "ImageConfigUnavailable" {
+					t.Fatalf("expected ResourceSynced=Unknown with reason ImageConfigUnavailable, got %+v", synced)
 				}
-				if msg := aws.ToString(advisory.Message); !strings.Contains(msg, "spec.imageConfig") {
-					t.Fatalf("advisory must identify the deferred spec field: %q", msg)
+				if msg := aws.ToString(synced.Message); !strings.Contains(msg, "spec.imageConfig") {
+					t.Fatalf("sync condition must identify the deferred spec field: %q", msg)
 				}
-				synced, err := rm.IsSynced(t.Context(), latest)
-				if err != nil || !synced || ackcondition.Synced(latest) != nil {
-					t.Fatalf("image read error overrode active Function sync: synced=%v, err=%v, conditions=%+v", synced, err, latest.Conditions())
-				}
+			} else if synced != nil {
+				t.Fatalf("unexpected ResourceSynced condition on read: %+v", synced)
 			}
 			delta := newResourceDelta(desired, latest)
 			if len(delta.Differences) != len(tc.paths) {
@@ -226,12 +231,19 @@ func TestFunctionImageConfig(t *testing.T) {
 				diffs, _ := json.Marshal(delta.Differences)
 				t.Fatalf("unexpected differences on the next read: %s", diffs)
 			}
-			if tc.response != nil && tc.response.Error != nil {
+			if tc.wantUnknown {
 				client.function.ImageConfigResponse = nil
 				recovered := read()
-				if ackcondition.AdvisoryWithReason(recovered, "ImageConfigUnavailable") != nil ||
-					!newResourceDelta(desired, recovered).DifferentAt("Spec.ImageConfig.WorkingDirectory") {
+				recoveryDelta := newResourceDelta(desired, recovered)
+				if ackcondition.Synced(recovered) != nil ||
+					!recoveryDelta.DifferentAt("Spec.ImageConfig.WorkingDirectory") {
 					t.Fatal("expected the deferred override to reconcile once Lambda returned a readable configuration")
+				}
+				if _, err := rm.Update(t.Context(), desired, recovered, recoveryDelta); !errors.Is(err, ErrFunctionUpdating) {
+					t.Fatalf("expected requeue after applying the deferred override, got %v", err)
+				}
+				if newResourceDelta(desired, read()).DifferentAt("Spec.ImageConfig") {
+					t.Fatal("deferred image configuration did not converge after recovery")
 				}
 			}
 		})

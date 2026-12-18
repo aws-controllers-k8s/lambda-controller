@@ -20,8 +20,8 @@
 	if r.ko.Spec.ImageConfig != nil && resp.Configuration.PackageType == svcsdktypes.PackageTypeImage {
 		switch image := ko.Status.ImageConfigResponse; {
 		case image != nil && image.Error != nil:
-			// Defer image updates until Lambda can return the overrides. Function references can still resolve.
-			ackcondition.SetAdvisory(&resource{ko}, corev1.ConditionTrue,
+			// Keep the copied imageConfig so unrelated fields can still reconcile.
+			ackcondition.SetSynced(&resource{ko}, corev1.ConditionUnknown,
 				aws.String("Lambda could not return the image configuration. " +
 					"ACK defers changes to spec.imageConfig until the next reconciliation that can read the overrides. " +
 					"See status.imageConfigResponse.error for details."),
