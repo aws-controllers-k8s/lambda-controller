@@ -221,6 +221,11 @@ func (rm *resourceManager) LateInitialize(
 	latestCopy := latest.DeepCopy()
 	lateInitConditionReason := ""
 	lateInitConditionMessage := ""
+	if synced := ackcondition.Synced(latestCopy); synced != nil && aws.ToString(synced.Reason) == imageConfigUpdating {
+		return latestCopy, requeueAfterFunctionUpdate
+	}
+	recordObservedImageConfig(rm.concreteResource(latestCopy).ko)
+
 	observed, err := rm.ReadOne(ctx, latestCopy)
 	if err != nil {
 		lateInitConditionMessage = "Unable to complete Read operation required for late initialization"

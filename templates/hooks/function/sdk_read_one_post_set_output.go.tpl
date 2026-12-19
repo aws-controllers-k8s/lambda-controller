@@ -16,6 +16,9 @@
 	if r.ko.Spec.Code != nil && r.ko.Spec.Code.S3BucketRef != nil {
 		ko.Spec.Code.S3BucketRef = r.ko.Spec.Code.S3BucketRef
 	}
+	if resp.Configuration.PackageType == svcsdktypes.PackageTypeImage {
+		rm.setObservedImageConfig(r, ko)
+	}
 	if resp.Configuration.Layers != nil {
 		f16 := []*svcapitypes.Layer{}
 		layer := []*string{}

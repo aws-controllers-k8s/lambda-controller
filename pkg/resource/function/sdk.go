@@ -386,6 +386,9 @@ func (rm *resourceManager) sdkFind(
 	if r.ko.Spec.Code != nil && r.ko.Spec.Code.S3BucketRef != nil {
 		ko.Spec.Code.S3BucketRef = r.ko.Spec.Code.S3BucketRef
 	}
+	if resp.Configuration.PackageType == svcsdktypes.PackageTypeImage {
+		rm.setObservedImageConfig(r, ko)
+	}
 	if resp.Configuration.Layers != nil {
 		f16 := []*svcapitypes.Layer{}
 		layer := []*string{}
@@ -777,6 +780,9 @@ func (rm *resourceManager) sdkCreate(
 			}
 		}
 	}()
+	if desired.ko.Spec.ImageConfig != nil {
+		rememberImageConfig(ko, desired.ko.Spec.ImageConfig)
+	}
 	if desired.ko.Spec.VPCConfig != nil {
 		if ko.Spec.VPCConfig == nil {
 			ko.Spec.VPCConfig = &svcapitypes.VPCConfig{}

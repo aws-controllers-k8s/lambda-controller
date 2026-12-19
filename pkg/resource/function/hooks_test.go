@@ -136,7 +136,7 @@ func (f *fakeHTTPClient) Do(req *http.Request) (*http.Response, error) {
 
 // newTestResourceManager builds a resourceManager whose SDK client routes all
 // requests through the supplied fake HTTP client.
-func newTestResourceManager(httpClient *fakeHTTPClient) *resourceManager {
+func newTestResourceManager(httpClient svcsdk.HTTPClient) *resourceManager {
 	sdkClient := svcsdk.New(svcsdk.Options{
 		Region:      "us-west-2",
 		Credentials: aws.AnonymousCredentials{},

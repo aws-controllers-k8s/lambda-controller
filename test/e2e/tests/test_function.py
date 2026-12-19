@@ -25,6 +25,7 @@ from zipfile import ZipFile
 from acktest import tags
 from acktest.resources import random_suffix_name
 from acktest.aws.identity import get_region, get_account_id
+from acktest.k8s import condition
 from acktest.k8s import resource as k8s
 
 from e2e import service_marker, CRD_GROUP, CRD_VERSION, load_lambda_resource
@@ -320,6 +321,11 @@ class TestFunction:
             "function_package_type_image",
             additional_replacements=replacements,
         )
+        initial_entry_point = ["/lambda-entrypoint.sh"]
+        initial_command = ["main.handler"]
+        resource_data["spec"]["imageConfig"] = {
+            "entryPoint": initial_entry_point, "command": initial_command,
+        }
         logging.debug(resource_data)
 
         # Create k8s resource
@@ -327,35 +333,70 @@ class TestFunction:
             CRD_GROUP, CRD_VERSION, RESOURCE_PLURAL,
             resource_name, namespace="default",
         )
-        k8s.create_custom_resource(ref, resource_data)
-        cr = k8s.wait_resource_consumed_by_controller(ref, wait_periods=CONTROLLER_WAIT_PERIODS, period_length=CONTROLLER_PERIOD_LENGTH)
-
-        assert cr is not None
-        assert k8s.get_resource_exists(ref)
-
-        time.sleep(CREATE_WAIT_AFTER_SECONDS)
-
-        cr = k8s.wait_resource_consumed_by_controller(ref, wait_periods=CONTROLLER_WAIT_PERIODS, period_length=CONTROLLER_PERIOD_LENGTH)
-
         lambda_validator = LambdaValidator(lambda_client)
-        # Check Lambda function exists
-        assert lambda_validator.function_exists(resource_name)
 
-        cr["spec"]["timeout"] = 10
-        cr["spec"]["ephemeralStorage"] = { "size" : 1024 }
+        def patch_spec(spec):
+            patched = k8s.patch_custom_resource(ref, {"spec": spec})
+            generation = patched["metadata"]["generation"]
+            for _ in range(CONTROLLER_WAIT_PERIODS):
+                synced = k8s.get_resource_condition(ref, condition.CONDITION_TYPE_RESOURCE_SYNCED)
+                if synced and synced["status"] == "True" and synced.get("observedGeneration", 0) >= generation:
+                    # ACK can report an active Function synced while Lambda is still updating it.
+                    lambda_client.get_waiter("function_updated_v2").wait(FunctionName=resource_name)
+                    return
+                time.sleep(CONTROLLER_PERIOD_LENGTH)
+            pytest.fail(f"Function did not sync generation {generation}, last condition was {synced}")
 
-        # Patch k8s resource
-        k8s.patch_custom_resource(ref, cr)
-        time.sleep(UPDATE_WAIT_AFTER_SECONDS)
+        k8s.create_custom_resource(ref, resource_data)
+        try:
+            assert k8s.wait_resource_consumed_by_controller(
+                ref, wait_periods=CONTROLLER_WAIT_PERIODS, period_length=CONTROLLER_PERIOD_LENGTH,
+            ) is not None
+            assert k8s.wait_on_condition(
+                ref, condition.CONDITION_TYPE_RESOURCE_SYNCED, "True",
+                wait_periods=CONTROLLER_WAIT_PERIODS, period_length=CONTROLLER_PERIOD_LENGTH,
+            )
+            config = lambda_validator.get_function(resource_name)["Configuration"]
+            image = config["ImageConfigResponse"]["ImageConfig"]
+            assert image["EntryPoint"] == initial_entry_point
+            assert image["Command"] == initial_command
 
-        # Check function updated fields
-        function = lambda_validator.get_function(resource_name)
-        assert function["Configuration"]["Timeout"] == 10
-        assert function["Configuration"]["EphemeralStorage"]["Size"] == 1024
+            entry_point = ["/usr/bin/env", "/lambda-entrypoint.sh"]
+            patch_spec({
+                "imageConfig": {"entryPoint": entry_point},
+                "timeout": 10,
+                "ephemeralStorage": {"size": 1024},
+            })
+            config = lambda_validator.get_function(resource_name)["Configuration"]
+            image = config["ImageConfigResponse"]["ImageConfig"]
+            assert image["EntryPoint"] == entry_point
+            assert image["Command"] == initial_command
+            assert config["Timeout"] == 10
+            assert config["EphemeralStorage"]["Size"] == 1024
 
-        # Delete k8s resource
-        _, deleted = k8s.delete_custom_resource(ref, wait_periods=DELETE_WAIT_PERIODS, period_length=DELETE_PERIOD_LENGTH)
-        assert deleted is True
+            patch_spec({"imageConfig": {"command": None}})
+            config = lambda_validator.get_function(resource_name)["Configuration"]
+            image = config["ImageConfigResponse"]["ImageConfig"]
+            assert image["EntryPoint"] == entry_point
+            assert not image.get("Command")
+            revision = config["RevisionId"]
+
+            # An empty command triggers a new generation with the same effective overrides.
+            patch_spec({"imageConfig": {"command": []}})
+            config = lambda_validator.get_function(resource_name)["Configuration"]
+            assert config["RevisionId"] == revision
+
+            # A merge patch removing the last override leaves an explicitly empty imageConfig.
+            patch_spec({"imageConfig": {"entryPoint": None, "command": None}})
+            config = lambda_validator.get_function(resource_name)["Configuration"]
+            image_response = config.get("ImageConfigResponse") or {}
+            assert not image_response.get("Error")
+            assert not (image_response.get("ImageConfig") or {}).get("EntryPoint")
+        finally:
+            _, deleted = k8s.delete_custom_resource(
+                ref, wait_periods=DELETE_WAIT_PERIODS, period_length=DELETE_PERIOD_LENGTH,
+            )
+            assert deleted is True
 
         time.sleep(DELETE_WAIT_AFTER_SECONDS)
 
