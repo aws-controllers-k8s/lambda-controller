@@ -164,6 +164,12 @@ resources:
         code: customPreCompare(delta, a, b)
       sdk_read_one_post_set_output:
         template_path: hooks/function/sdk_read_one_post_set_output.go.tpl
+      late_initialize_pre_read_one:
+        code: |
+          if synced := ackcondition.Synced(latestCopy); synced != nil && aws.ToString(synced.Reason) == imageConfigUpdating {
+              return latestCopy, requeueAfterFunctionUpdate
+          }
+          recordObservedImageConfig(rm.concreteResource(latestCopy).ko)
       sdk_create_post_build_request:
         template_path: hooks/function/sdk_create_post_build_request.go.tpl
       sdk_create_post_set_output:

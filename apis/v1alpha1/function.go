@@ -87,6 +87,8 @@ type FunctionSpec struct {
 	// When imageConfig is present, ACK manages all three overrides. Omit an
 	// individual override to use its container image default. Set imageConfig
 	// to {} to restore all container image defaults.
+	// Initial adoption with adoption-policy "adopt" imports readable overrides
+	// from Lambda into the spec.
 	ImageConfig *ImageConfig `json:"imageConfig,omitempty"`
 	// The ARN of the Key Management Service (KMS) customer managed key that's used
 	// to encrypt the following resources:

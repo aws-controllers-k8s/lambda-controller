@@ -1,3 +1,6 @@
+	if desired.ko.Spec.ImageConfig != nil {
+		rememberImageConfig(ko, desired.ko.Spec.ImageConfig)
+	}
 	if desired.ko.Spec.VPCConfig != nil {
 		if ko.Spec.VPCConfig == nil {
 			ko.Spec.VPCConfig = &svcapitypes.VPCConfig{}

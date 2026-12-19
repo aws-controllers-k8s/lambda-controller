@@ -15,6 +15,8 @@ package function
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -22,13 +24,18 @@ import (
 	"time"
 
 	svcapitypes "github.com/aws-controllers-k8s/lambda-controller/apis/v1alpha1"
+	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
+	ackcondition "github.com/aws-controllers-k8s/runtime/pkg/condition"
 	ackerr "github.com/aws-controllers-k8s/runtime/pkg/errors"
+	"github.com/aws-controllers-k8s/runtime/pkg/featuregate"
 	ackrequeue "github.com/aws-controllers-k8s/runtime/pkg/requeue"
+	ackrt "github.com/aws-controllers-k8s/runtime/pkg/runtime"
 	ackrtlog "github.com/aws-controllers-k8s/runtime/pkg/runtime/log"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	svcsdk "github.com/aws/aws-sdk-go-v2/service/lambda"
 	svcsdktypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 )
 
@@ -165,6 +172,15 @@ func (rm *resourceManager) customUpdateFunction(
 		err = rm.updateFunctionConfiguration(ctx, desired, delta)
 		if err != nil {
 			return updatedStatusResource, err
+		}
+		if image := desired.ko.Spec.ImageConfig; image != nil && delta.DifferentAt("Spec.ImageConfig") {
+			// A successful return lets the runtime persist the annotation before requeuing.
+			rememberImageConfig(updatedStatusResource.ko, image)
+			if ackcondition.Synced(updatedStatusResource) == nil {
+				ackcondition.SetSynced(updatedStatusResource, corev1.ConditionFalse,
+					aws.String("Waiting to verify the updated image configuration."), aws.String(imageConfigUpdating))
+			}
+			return updatedStatusResource, nil
 		}
 	}
 
@@ -385,11 +401,7 @@ func (rm *resourceManager) updateFunctionConfiguration(
 
 	_, err = rm.sdkapi.UpdateFunctionConfiguration(ctx, input)
 	rm.metrics.RecordAPICall("UPDATE", "UpdateFunctionConfiguration", err)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 // updateFunctionsTags uses TagResource and UntagResource to add, remove and update
@@ -551,7 +563,7 @@ func customPreCompare(
 	a *resource,
 	b *resource,
 ) {
-	compareImageConfig(delta, a.ko.Spec.ImageConfig, b.ko.Spec.ImageConfig)
+	compareImageConfig(delta, a.ko.Spec.ImageConfig, b.ko)
 
 	// No need to compare difference in S3 Key/Bucket/ObjectVersion. As in sdkFind() there is a copy 'ko := r.ko.DeepCopy()'
 	// of S3 Key/Bucket/ObjectVersion passed. This 'ko' then stores the values of latest S3 fields which API returns
@@ -579,10 +591,109 @@ func customPreCompare(
 	}
 }
 
-func compareImageConfig(delta *ackcompare.Delta, desired, observed *svcapitypes.ImageConfig) {
-	if desired == nil {
+const (
+	imageConfigHashAnnotation = "lambda.services.k8s.aws/image-config-hash"
+	imageConfigUpdating       = "ImageConfigUpdating"
+	imageConfigUnavailable    = "ImageConfigUnavailable"
+)
+
+func (rm *resourceManager) setObservedImageConfig(desired *resource, latest *svcapitypes.Function) {
+	managed := desired.ko.Spec.ImageConfig != nil
+	if !managed {
+		// Only the initial adopt policy imports AWS values into an undeclared spec.
+		if !rm.cfg.FeatureGates.IsEnabled(featuregate.ResourceAdoption) || ackrt.IsAdopted(desired) ||
+			desired.ko.Annotations[ackv1alpha1.AnnotationAdoptionPolicy] != string(ackrt.AdoptionPolicy_Adopt) ||
+			containsFinalizer(desired.ko, FinalizerString) {
+			return
+		}
+	}
+	image := latest.Status.ImageConfigResponse
+	if image != nil && image.Error != nil {
+		if managed {
+			rm.setImageConfigUnavailable(&resource{latest})
+		}
 		return
 	}
+
+	latest.Spec.ImageConfig = nil
+	if image != nil {
+		latest.Spec.ImageConfig = image.ImageConfig.DeepCopy()
+	}
+	if managed && latest.Spec.ImageConfig == nil {
+		latest.Spec.ImageConfig = &svcapitypes.ImageConfig{}
+	}
+}
+
+func (rm *resourceManager) setImageConfigUnavailable(latest *resource) {
+	reason := imageConfigUnavailable
+	message := "Lambda could not return the image configuration. ACK can apply edits to spec.imageConfig and will retry verification. See status.imageConfigResponse.error for details."
+	// Lambda replaces the whole block. Preserve any overrides owned elsewhere.
+	if rm.cfg.FeatureGates.IsEnabled(featuregate.IgnoreFieldDrift) {
+		for _, path := range ackrt.IgnoreFieldDriftPaths(latest) {
+			switch strings.ToLower(path) {
+			case "spec", "spec.imageconfig":
+				return
+			case "spec.imageconfig.command", "spec.imageconfig.entrypoint", "spec.imageconfig.workingdirectory":
+				reason = "ImageConfigPartiallyManaged"
+				message = "ACK needs a readable image configuration to preserve the overrides listed in services.k8s.aws/ignore-field-drift. See status.imageConfigResponse.error for details."
+			}
+		}
+	}
+	ackcondition.SetSynced(latest, corev1.ConditionUnknown, &message, &reason)
+}
+
+// LateInitialize persists this metadata on reads, including when no AWS update was needed.
+func recordObservedImageConfig(latest *svcapitypes.Function) {
+	if latest.Spec.ImageConfig == nil {
+		delete(latest.Annotations, imageConfigHashAnnotation)
+		return
+	}
+	if aws.ToString(latest.Spec.PackageType) != string(svcsdktypes.PackageTypeImage) {
+		return
+	}
+	var observed *svcapitypes.ImageConfig
+	if image := latest.Status.ImageConfigResponse; image != nil {
+		if image.Error != nil {
+			return
+		}
+		observed = image.ImageConfig
+	}
+	rememberImageConfig(latest, observed)
+}
+
+func rememberImageConfig(f *svcapitypes.Function, image *svcapitypes.ImageConfig) {
+	if f.Annotations == nil {
+		f.Annotations = make(map[string]string)
+	}
+	f.Annotations[imageConfigHashAnnotation] = imageConfigHash(image)
+}
+
+// Use the same empty defaults and argument order as the field comparison.
+func imageConfigHash(image *svcapitypes.ImageConfig) string {
+	if image == nil {
+		image = &svcapitypes.ImageConfig{}
+	}
+	config := *image
+	if aws.ToString(config.WorkingDirectory) == "" {
+		config.WorkingDirectory = nil
+	}
+	data, _ := json.Marshal(config) // ImageConfig contains only strings and slices of strings.
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func compareImageConfig(delta *ackcompare.Delta, desired *svcapitypes.ImageConfig, latest *svcapitypes.Function) {
+	if desired == nil || aws.ToString(latest.Spec.PackageType) != string(svcsdktypes.PackageTypeImage) {
+		return
+	}
+	if image := latest.Status.ImageConfigResponse; image != nil && image.Error != nil {
+		synced := ackcondition.Synced(&resource{latest})
+		if synced != nil && aws.ToString(synced.Reason) == imageConfigUnavailable &&
+			imageConfigHash(desired) != latest.Annotations[imageConfigHashAnnotation] {
+			delta.Add("Spec.ImageConfig", desired, nil)
+		}
+		return
+	}
+	observed := latest.Spec.ImageConfig
 	// Lambda can report no overrides as an absent or empty ImageConfig.
 	if observed == nil {
 		observed = &svcapitypes.ImageConfig{}
